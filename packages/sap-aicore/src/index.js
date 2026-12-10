@@ -5,7 +5,9 @@ import { createHash } from "node:crypto"
 import { discover, projectModels, isPermittedModel, parseDate } from "./discovery.js"
 import { validateRequest, dispatch, responseError } from "./responses.js"
 import { validateRequest as validateMessagesRequest, dispatch as messagesDispatch } from "./messages.js"
-import { readJSONRequest } from "./transport.js"
+import { validateRequest as validateGeminiRequest, dispatch as geminiDispatch } from "./gemini.js"
+import { validateRequest as validateEmbeddingsRequest, dispatch as embeddingsDispatch } from "./embeddings.js"
+import { readJSONBody, readJSONRequest } from "./transport.js"
 import { pluginRevision } from "./revision.js"
 
 // Per-protocol transports keyed by the registry entry's protocol. The account
@@ -14,9 +16,13 @@ import { pluginRevision } from "./revision.js"
 const TRANSPORTS = {
   responses: { validateRequest, dispatch },
   anthropic: { validateRequest: validateMessagesRequest, dispatch: messagesDispatch },
+  gemini: { validateRequest: validateGeminiRequest, dispatch: geminiDispatch },
+  embeddings: { validateRequest: validateEmbeddingsRequest, dispatch: embeddingsDispatch },
 }
 // Account-root client routes the host rewrites to, mapped to their protocol.
-const ROUTES = { "/responses": "responses", "/messages": "anthropic" }
+const ROUTES = { "/responses": "responses", "/messages": "anthropic", "/embeddings": "embeddings" }
+// Native Gemini route that Magpie's pluginFetch rewrites @ai-sdk/google models to.
+const GEMINI_ROUTE = /^\/models\/([A-Za-z0-9._-]+):(streamGenerateContent|generateContent)$/
 // Recognition for unavailable-model errors only; eligibility remains discovery's.
 const KNOWN_CLAUDE_MODELS = new Set(["claude-opus-4-8", "claude-sonnet-4-6"])
 
@@ -293,12 +299,30 @@ async function exchange(creds, controller) {
 
 function requestTarget(input, init) {
   const request = input instanceof Request ? input : null
-  const url = serviceURL(request ? request.url : String(input))
+  const raw = request ? request.url : String(input)
   const method = init?.method ?? request?.method ?? "GET"
+  if (typeof method !== "string" || method.toUpperCase() !== "POST") throw failure("destination")
+  if (typeof raw !== "string" || !/^https:\/\//i.test(raw) || /[\x00-\x20\x7f-\x9f\\\s#]/.test(raw)) {
+    throw failure("destination")
+  }
+  if (/%(?:2f|5c|2e)/i.test(raw) || /\/(?:\.|\.\.)(?:\/|$)/.test(raw)) throw failure("destination")
+  let url
+  try { url = new URL(raw) } catch { throw failure("destination") }
+  if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash || !AI_HOST.test(url.hostname)) {
+    throw failure("destination")
+  }
+  const signal = init?.signal ?? request?.signal
+  const geminiMatch = GEMINI_ROUTE.exec(url.pathname)
+  if (geminiMatch) {
+    const stream = geminiMatch[2] === "streamGenerateContent"
+    const hasQuery = raw.includes("?")
+    if (hasQuery && !(stream && url.search === "?alt=sse" && raw.endsWith("?alt=sse"))) throw failure("destination")
+    return { origin: url.origin, signal, protocol: "gemini", model: geminiMatch[1], stream }
+  }
+  if (raw.includes("?") || url.search) throw failure("destination")
   const protocol = Object.hasOwn(ROUTES, url.pathname) ? ROUTES[url.pathname] : undefined
-  if (typeof method !== "string" || method.toUpperCase() !== "POST" ||
-      !AI_HOST.test(url.hostname) || protocol === undefined) throw failure("destination")
-  return { origin: url.origin, signal: init?.signal ?? request?.signal, protocol }
+  if (protocol === undefined) throw failure("destination")
+  return { origin: url.origin, signal, protocol }
 }
 
 const CREDENTIAL_HEADERS = new Set(["api-key", "x-api-key", "x-goog-api-key", "openai-api-key", "x-auth-token", "x-access-token", "client-secret", "x-client-secret"])
@@ -612,12 +636,15 @@ export async function SAPAICorePlugin(input) {
           const work = (async () => {
             await check()
             const transport = TRANSPORTS[target.protocol]
-            const request = await readJSONRequest(input, init, controller.signal)
+            const request = target.protocol === "gemini"
+              ? await readJSONBody(input, init, controller.signal)
+              : await readJSONRequest(input, init, controller.signal)
+            const requestedModel = target.protocol === "gemini" ? target.model : request.model
             const entries = await registryFor(gen, controller.signal, check)
             await check()
-            const entry = entries[request.model]
+            const entry = entries[requestedModel]
             if (!entry) {
-              const code = isPermittedModel(request.model) || KNOWN_CLAUDE_MODELS.has(request.model) ? "unavailable-model" : "unknown-model"
+              const code = isPermittedModel(requestedModel) || KNOWN_CLAUDE_MODELS.has(requestedModel) ? "unavailable-model" : "unknown-model"
               throw Object.assign(failure(code), { status: 404 })
             }
             // The client route must match the selected model's native protocol:
@@ -628,7 +655,7 @@ export async function SAPAICorePlugin(input) {
             await check()
             if (controller.signal.aborted) throw controller.signal.reason
             const response = await transport.dispatch({
-              entry, body, credentials: gen.credentials, token, signal: controller.signal,
+              entry, body, stream: target.stream, credentials: gen.credentials, token, signal: controller.signal,
               extraSecrets: incomingSecrets(input, init),
               rejectedToken: () => { if (gen.token === token) gen.token = null },
             })

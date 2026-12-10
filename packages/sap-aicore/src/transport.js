@@ -186,8 +186,8 @@ export async function readBytes(input, init, signal) {
   throw invalid("The request body type is not supported.")
 }
 
-/** Parse the bounded JSON routing envelope before protocol-specific validation. */
-export async function readJSONRequest(input, init, signal) {
+/** Parse a bounded JSON object body without requiring a top-level "model" field. */
+export async function readJSONBody(input, init, signal) {
   if (signal?.aborted) throw abortReason(signal)
   const bytes = await readBytes(input, init, signal)
   let text
@@ -197,6 +197,12 @@ export async function readJSONRequest(input, init, signal) {
   try { body = JSON.parse(text) }
   catch { throw invalid("The request body is not valid JSON.") }
   if (!isObject(body)) throw invalid("The request body must be a JSON object.")
+  return /** @type {Record<string, unknown>} */ (body)
+}
+
+/** Parse the bounded JSON routing envelope before protocol-specific validation. */
+export async function readJSONRequest(input, init, signal) {
+  const body = await readJSONBody(input, init, signal)
   if (typeof body.model !== "string" || !body.model || /[\x00-\x1f\x7f]/.test(body.model)) throw invalid("The \"model\" parameter must be a non-empty string.")
   return /** @type {{model: string} & Record<string, unknown>} */ (body)
 }

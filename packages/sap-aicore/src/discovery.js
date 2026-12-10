@@ -164,7 +164,7 @@ async function collect(context) {
     if (pages >= MAX_PAGES) throw failure("exhausted")
     const resources = pageRows(await requestJSON(context, "/v2/lm/deployments", {
       scenarioId: "foundation-models",
-      executableIds: "azure-openai,aws-bedrock",
+      executableIds: "azure-openai,aws-bedrock,gcp-vertexai",
       status: "RUNNING",
       $top: String(PAGE_SIZE),
       $skip: String(skip),
@@ -237,7 +237,7 @@ function deploymentUrl(raw, origin, id) {
   return raw
 }
 
-const EXECUTABLES = new Set(["azure-openai", "aws-bedrock"])
+const EXECUTABLES = new Set(["azure-openai", "aws-bedrock", "gcp-vertexai"])
 
 function resolveIdentity(deployment, configuration) {
   if (!isObject(configuration)) return null
@@ -341,6 +341,9 @@ function resolveMetadata(model, activeVersion, executableId) {
     if (!Array.isArray(version.inputTypes) || !version.inputTypes.every(t => typeof t === "string")) return null
     if (!version.inputTypes.includes("text")) return null
   }
+  if (version.capabilities !== undefined) {
+    if (!Array.isArray(version.capabilities) || !version.capabilities.every(t => typeof t === "string")) return null
+  }
 
   const metadata = {}
   if (version.contextLength !== undefined) {
@@ -358,6 +361,7 @@ function resolveMetadata(model, activeVersion, executableId) {
   if (version.streamingSupported !== undefined) metadata.streamingSupported = version.streamingSupported
   if (version.deprecated !== undefined) metadata.deprecated = version.deprecated
   if (version.inputTypes !== undefined) metadata.inputTypes = Object.freeze([...version.inputTypes])
+  if (version.capabilities !== undefined) metadata.capabilities = Object.freeze([...version.capabilities])
   return metadata
 }
 
@@ -378,13 +382,37 @@ function freezeEntry(deployment, identity, url, activeVersion, metadata, extra) 
   return Object.freeze(entry)
 }
 
-// GPT major version >= 6, OpenAI Responses on /responses.
+const GEMINI_MODEL = /^gemini-[a-z0-9._-]+$/i
+const EMBEDDING_MODEL = /^[a-z0-9][a-z0-9._-]*$/i
+
+function isEmbeddingMetadata(metadata) {
+  return Array.isArray(metadata.capabilities) &&
+    metadata.capabilities.includes("embedding") &&
+    !metadata.capabilities.includes("text-generation")
+}
+
+// GPT major version >= 6 (OpenAI Responses on /responses) or Azure OpenAI
+// embedding deployments (/embeddings?api-version=2024-02-01).
 function resolveResponses(deployment, identity, model, url) {
-  if (!isPermittedModel(identity.modelName)) return null
   const activeVersion = resolveActive(deployment, identity.modelName, identity.configuredVersion)
   if (activeVersion === null) return null
   const metadata = resolveMetadata(model, activeVersion, "azure-openai")
-  if (metadata === null || metadata.streamingSupported === false) return null
+  if (metadata === null) return null
+  if (isEmbeddingMetadata(metadata) && EMBEDDING_MODEL.test(identity.modelName)) {
+    const displayLabel = typeof model.displayName === "string" && model.displayName.trim()
+      ? model.displayName.trim() : identity.modelName
+    return freezeEntry(deployment, identity, url, activeVersion, metadata, {
+      protocol: "embeddings",
+      embeddingKind: "azure-openai",
+      canonicalID: identity.modelName,
+      displayLabel,
+      apiNpm: "@ai-sdk/openai",
+      routePolicy: Object.freeze({ path: "/embeddings", query: true, apiVersion: "2024-02-01" }),
+      capabilities: Object.freeze({ text: false, functionTool: false, streaming: false, image: false, embedding: true }),
+    })
+  }
+  if (!isPermittedModel(identity.modelName)) return null
+  if (metadata.streamingSupported === false) return null
   return freezeEntry(deployment, identity, url, activeVersion, metadata, {
     protocol: "responses",
     canonicalID: identity.modelName,
@@ -392,6 +420,53 @@ function resolveResponses(deployment, identity, model, url) {
     apiNpm: "@ai-sdk/openai",
     routePolicy: Object.freeze({ path: "/responses", query: false }),
     capabilities: Object.freeze({ text: true, functionTool: true, streaming: true, image: metadata.inputTypes?.includes("image") === true }),
+  })
+}
+
+// GCP Vertex AI Gemini deployments: text-generation models on native
+// :generateContent / :streamGenerateContent?alt=sse, and embedding models on
+// :embedContent (exposed to Magpie via OpenAI-shaped /embeddings).
+function resolveVertexAI(deployment, identity, model, url) {
+  const activeVersion = resolveActive(deployment, identity.modelName, identity.configuredVersion)
+  if (activeVersion === null) return null
+  const metadata = resolveMetadata(model, activeVersion, "gcp-vertexai")
+  if (metadata === null) return null
+  if (model.provider !== undefined && (typeof model.provider !== "string" || model.provider.trim().toLowerCase() !== "google")) return null
+  if (!GEMINI_MODEL.test(identity.modelName)) return null
+  const displayLabel = typeof model.displayName === "string" && model.displayName.trim()
+    ? model.displayName.trim() : identity.modelName
+  if (isEmbeddingMetadata(metadata)) {
+    return freezeEntry(deployment, identity, url, activeVersion, metadata, {
+      protocol: "embeddings",
+      embeddingKind: "gcp-vertexai",
+      canonicalID: identity.modelName,
+      displayLabel,
+      apiNpm: "@ai-sdk/google",
+      routePolicy: Object.freeze({ path: `/models/${identity.modelName}:embedContent`, query: false }),
+      capabilities: Object.freeze({ text: false, functionTool: false, streaming: false, image: metadata.inputTypes?.includes("image") === true, embedding: true }),
+    })
+  }
+  if (metadata.streamingSupported === false) return null
+  if (Array.isArray(metadata.capabilities) && !metadata.capabilities.includes("text-generation")) return null
+  return freezeEntry(deployment, identity, url, activeVersion, metadata, {
+    protocol: "gemini",
+    canonicalID: identity.modelName,
+    displayLabel,
+    apiNpm: "@ai-sdk/google",
+    routePolicy: Object.freeze({
+      generate: `/models/${identity.modelName}:generateContent`,
+      stream: `/models/${identity.modelName}:streamGenerateContent`,
+      query: true,
+    }),
+    capabilities: Object.freeze({
+      text: true,
+      functionTool: true,
+      streaming: true,
+      reasoning: metadata.capabilities?.includes("reasoning") === true,
+      image: metadata.inputTypes?.includes("image") === true,
+      audio: metadata.inputTypes?.includes("audio") === true,
+      video: metadata.inputTypes?.includes("video") === true,
+    }),
   })
 }
 // Verified request-policy baselines. Emitted only for the two live-verified
@@ -458,6 +533,7 @@ export function resolveDeployment({ deployment, configuration, catalog, aiRoot }
 
   if (identity.executableId === "azure-openai") return resolveResponses(deployment, identity, model, url)
   if (identity.executableId === "aws-bedrock") return resolveAnthropic(deployment, identity, model, url)
+  if (identity.executableId === "gcp-vertexai") return resolveVertexAI(deployment, identity, model, url)
   return null
 }
 
@@ -678,16 +754,31 @@ export function projectModels(registry) {
   const catalog = {}
   for (const canonicalID of Object.keys(registry)) {
     const entry = registry[canonicalID]
+    const isEmbedding = entry.protocol === "embeddings"
+    const isGemini = entry.protocol === "gemini"
     const model = {
       id: entry.canonicalID,
       name: entry.displayLabel,
       providerID: "sap-aicore",
       api: { id: entry.canonicalID, npm: entry.apiNpm },
       capabilities: {
+        ...(isGemini && entry.capabilities.reasoning === true ? { reasoning: true } : {}),
         toolcall: entry.capabilities.functionTool === true,
-        attachment: entry.capabilities.image === true,
-        input: { text: true, image: entry.capabilities.image === true, audio: false, video: false, pdf: false },
-        output: { text: true, image: false, audio: false, video: false, pdf: false },
+        attachment: !isEmbedding && entry.capabilities.image === true,
+        input: {
+          text: true,
+          image: !isEmbedding && entry.capabilities.image === true,
+          audio: isGemini && entry.capabilities.audio === true,
+          video: isGemini && entry.capabilities.video === true,
+          pdf: false,
+        },
+        output: {
+          text: !isEmbedding,
+          image: false,
+          audio: false,
+          video: false,
+          pdf: false,
+        },
       },
     }
     const contextLength = entry.metadata?.contextLength
